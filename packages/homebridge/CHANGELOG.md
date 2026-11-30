@@ -1,5 +1,13 @@
 # @hyjk2000/homebridge-bravia
 
+## 0.0.6
+
+### Patch Changes
+
+- Updated dependencies [bc059c7]
+- Updated dependencies [86d61f2]
+  - @hyjk2000/bravia-sdk@0.2.0
+
 ## 0.0.5
 
 ### Patch Changes
