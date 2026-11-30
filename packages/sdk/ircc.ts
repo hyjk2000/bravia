@@ -23,10 +23,17 @@ export const IRCC_CODES = {
 export class Ircc {
   private readonly transport: BraviaTransport;
 
+  /** Use `Bravia.ircc` to access remote-control actions. */
   constructor(transport: BraviaTransport) {
     this.transport = transport;
   }
 
+  /**
+   * Send one remote-control key action.
+   * The effect depends on the active screen and the display's supported keys.
+   *
+   * @param code Base64-encoded IRCC code, such as a value from `IRCC_CODES`.
+   */
   public sendCode(code: string): Promise<void> {
     const escapedCode = code.replace(/[&<>]/g, (character) => {
       switch (character) {

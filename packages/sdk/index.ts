@@ -14,6 +14,10 @@ export * from "./ircc.ts";
 export * from "./system.ts";
 export { BraviaError, type BraviaOptions, type RpcResponse } from "./transport.ts";
 
+/**
+ * Client for one BRAVIA TV. Configure IP control on the TV before connecting.
+ * Requests are not retried; callers manage polling, persistence, and wake readiness.
+ */
 export class Bravia {
   private readonly transport: BraviaTransport;
   readonly accessControl: AccessControl;
@@ -33,7 +37,11 @@ export class Bravia {
     this.system = new System(this.transport);
   }
 
-  /** Persist this value to restore the authenticated session in another client. */
+  /**
+   * Latest session cookie, or undefined if none is available.
+   * Save securely after requests to retain session updates, then pass as
+   * {@link BraviaOptions.cookie} when creating a new client.
+   */
   get cookie(): string | undefined {
     return this.transport.cookie;
   }

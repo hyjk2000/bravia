@@ -3,11 +3,13 @@ import { BraviaError, HttpError, type BraviaTransport } from "./transport.ts";
 export interface RegistrationOptions {
   /** Stable identity for this controller; reuse it when renewing registration. */
   clientid: string;
+  /** Controller name shown by the TV. */
   nickname: string;
-  /** PIN displayed by the TV; omit to initiate the challenge. */
+  /** PIN displayed by the TV; omit to request one. Used only for this registration. */
   pin?: string;
 }
 
+/** PIN pairing, accessed through `Bravia.accessControl`. */
 export class AccessControl {
   private readonly transport: BraviaTransport;
 
@@ -15,7 +17,16 @@ export class AccessControl {
     this.transport = transport;
   }
 
-  /** Returns the session cookie, or null for a PIN challenge/no session cookie. */
+  /**
+   * Requests a PIN challenge, or submits the PIN with the same controller identity.
+   * Store the returned cookie securely to restore the session in another client.
+   * PSK authentication does not require pairing.
+   *
+   * @returns The available session cookie (possibly an existing one), or null on
+   * an HTTP/API 401 challenge or a successful response without a cookie.
+   * A null result does not confirm registration.
+   * @throws On failures other than an HTTP/API 401 response.
+   */
   async actRegister({ clientid, nickname, pin }: RegistrationOptions): Promise<string | null> {
     try {
       await this.transport.call<[]>(

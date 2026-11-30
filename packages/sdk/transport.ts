@@ -1,7 +1,10 @@
 import { parseSetCookie, stringifyCookie } from "cookie";
 
+/** Successful Sony response. List methods place the list inside `result[0]`. */
 export type RpcResponse<R extends unknown[]> = {
+  /** Request correlation ID, not an error code. */
   id: number;
+  /** Method-specific result tuple; setters may return an empty tuple or `[0]`. */
   result: R;
 };
 
@@ -10,23 +13,30 @@ type RpcErrorResponse = {
   error: [code: number, message: string];
 };
 
+/** Connection and authentication settings for a `Bravia` client. */
 export interface BraviaOptions {
-  /** TV origin, for example http://192.168.1.100:80. */
+  /** TV origin, including scheme and optional port, e.g. `http://192.168.1.100:80`. */
   baseUrl: string;
-  /** Previously persisted auth=name session cookie. */
+  /** Saved session cookie in `auth=value` form, without cookie attributes. */
   cookie?: string;
-  /** Pre-shared key configured in the TV's IP control settings. */
+  /** Pre-shared key configured on the TV; applies to API calls and remote keys. */
   psk?: string;
   /** Request deadline in milliseconds, including JSON body reads. Defaults to 10,000. */
   timeoutMs?: number;
 }
 
+/**
+ * A request rejected by the Sony API.
+ * HTTP, network, timeout, and response-parsing failures are separate errors.
+ */
 export class BraviaError extends Error {
   override name = "BraviaError";
 
+  /** TV diagnostic text. Branch on {@link id}, not this message. */
   public errorMessage: string;
   /** Sony API error code, not the JSON-RPC correlation ID. */
   public id: number;
+  /** Correlation ID returned by the TV for the failed request. */
   public requestId: number;
 
   constructor(errorMessage: string, id: number, requestId: number) {

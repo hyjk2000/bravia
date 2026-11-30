@@ -10,7 +10,7 @@ Homebridge platform → authentication → shared SDK transport → Sony JSON-RP
 
 ## Key Directories
 
-- `packages/sdk/`: tsdown-built ESM SDK with bundled declarations in `dist/`. Protocol reference: `docs/sony-tv-api.md`.
+- `packages/sdk/`: tsdown-built ESM SDK with bundled declarations in `dist/`. Usage and protocol sources: `README.md`; API contracts: public JSDoc.
 - `packages/homebridge/`: Node-targeted plugin. Private credentials/external-accessory state live outside the repo at `<Homebridge storage>/plugin-persist/hyjk2000-homebridge-bravia/<uuid>.json`.
 
 ## Development Commands

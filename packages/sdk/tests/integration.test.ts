@@ -124,7 +124,7 @@ describe("Homebridge input selection: power on → select input/app → poll →
       source: "extInput:hdmi",
     });
 
-    // setActiveIdentifier(app) → setActiveApp(); app URIs are opaque, including quoted text.
+    // setActiveIdentifier(app) → setActiveApp()
     const {
       result: [apps],
     } = await client.appControl.getApplicationList();
