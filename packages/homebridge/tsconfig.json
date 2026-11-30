@@ -1,5 +1,9 @@
 {
   "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    // Resolve SDK TypeScript source for LSP code navigation
+    "customConditions": ["bravia-dev"]
+  },
   "include": ["**/*.ts"],
   "exclude": ["dist", "node_modules"]
 }

@@ -10,16 +10,16 @@
     "supports-hap",
     "television"
   ],
+  "homepage": "https://github.com/hyjk2000/bravia/tree/master/packages/homebridge#readme",
+  "bugs": {
+    "url": "https://github.com/hyjk2000/bravia/issues"
+  },
   "license": "MIT",
   "author": "James Shi",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hyjk2000/bravia.git",
     "directory": "packages/homebridge"
-  },
-  "homepage": "https://github.com/hyjk2000/bravia/tree/master/packages/homebridge#readme",
-  "bugs": {
-    "url": "https://github.com/hyjk2000/bravia/issues"
   },
   "files": [
     "dist",
