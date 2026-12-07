@@ -1,12 +1,63 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { format } from "node:util";
+import { BraviaError } from "@hyjk2000/bravia-sdk";
 import type { Logging } from "homebridge";
 import { Authentication } from "./authentication.ts";
 
+test("a configured PSK uses the same client and never attempts PIN registration", async () => {
+  const info = vi.fn();
+  const quiet = () => {};
+  const log: Logging = Object.assign(quiet, {
+    prefix: "test",
+    info,
+    success: quiet,
+    warn: quiet,
+    error: quiet,
+    debug: quiet,
+    log: quiet,
+  });
+  const authentication = new Authentication({
+    config: { name: "TV", ip: "127.0.0.1", psk: "configured-psk" },
+    baseUrl: "http://127.0.0.1",
+    clientid: "homebridge",
+    log,
+  });
+  let valid = false;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    if (typeof init?.body !== "string") throw new Error("Expected a JSON-RPC request body");
+    const { id } = JSON.parse(init.body) as { id: number };
+    return valid
+      ? Response.json({ id, result: [{ model: "BRAVIA" }] })
+      : Response.json({ id, error: [403, "Forbidden"] }, { status: 403 });
+  });
+  try {
+    await expect(authentication.authenticate()).rejects.toMatchObject({ id: 403, requestId: 1 });
+    valid = true;
+    const client = await authentication.authenticate();
+    await expect(authentication.authenticate()).resolves.toBe(client);
+
+    authentication.refreshAfterFailure(new BraviaError("Forbidden", 403, 3));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toEqual(new URL("http://127.0.0.1/sony/system"));
+      expect(new Headers(init?.headers).get("X-Auth-PSK")).toBe("configured-psk");
+    }
+    expect(info).not.toHaveBeenCalled();
+  } finally {
+    authentication.stop();
+    fetch.mockRestore();
+  }
+});
+
 test("concurrent PIN sessions use reachable free ports and preserve pairing and shutdown", async () => {
+  const registered = new Set<string>();
+  let issuedSessions = 0;
+  let activeCookie: string | undefined;
+  let renewals = 0;
+  const renewed = Promise.withResolvers<void>();
   const tv = createServer((request, response) => {
     let body = "";
     request.setEncoding("utf8");
@@ -14,15 +65,34 @@ test("concurrent PIN sessions use reachable free ports and preserve pairing and 
       body += chunk;
     });
     request.on("end", () => {
-      const { id } = JSON.parse(body) as { id: number };
-      if (request.headers.authorization !== `Basic ${btoa(":1234")}`) {
-        response.writeHead(401);
-        response.end();
+      const { id, method, params } = JSON.parse(body) as {
+        id: number;
+        method: string;
+        params: [{ clientid: string }];
+      };
+      response.setHeader("Content-Type", "application/json");
+      if (method === "getSystemInformation") {
+        if (activeCookie !== undefined && request.headers.cookie === activeCookie) {
+          response.end(JSON.stringify({ id, result: [{ model: "BRAVIA" }] }));
+        } else {
+          response.writeHead(403);
+          response.end(JSON.stringify({ id, error: [403, "Forbidden"] }));
+        }
         return;
       }
-      response.setHeader("Set-Cookie", "auth=paired; Path=/");
-      response.setHeader("Content-Type", "application/json");
+      const { clientid } = params[0];
+      if (registered.has(clientid)) {
+        renewals++;
+      } else if (request.headers.authorization !== `Basic ${btoa(":1234")}`) {
+        response.writeHead(401);
+        response.end(JSON.stringify({ id, error: [401, "Unauthorized"] }));
+        return;
+      }
+      registered.add(clientid);
+      activeCookie = `auth=paired-${++issuedSessions}`;
+      response.setHeader("Set-Cookie", `${activeCookie}; Path=/sony/`);
       response.end(JSON.stringify({ id, result: [] }));
+      if (renewals) renewed.resolve();
     });
   });
   tv.listen(0, "127.0.0.1");
@@ -50,7 +120,7 @@ test("concurrent PIN sessions use reachable free ports and preserve pairing and 
     const authentication = new Authentication({
       config: { name, ip: "127.0.0.1" },
       baseUrl: `http://127.0.0.1:${address.port}`,
-      clientId: name,
+      clientid: name,
       log,
     });
     const result = authentication.authenticate();
@@ -80,6 +150,12 @@ test("concurrent PIN sessions use reachable free ports and preserve pairing and 
     });
     expect(rejected.status).toBe(403);
     await rejected.text();
+    const wrongPin = await fetch(pairUrl, {
+      method: "POST",
+      body: new URLSearchParams({ pin: "0000" }),
+    });
+    expect(wrongPin.status).toBe(401);
+    await wrongPin.text();
     const paired = await fetch(pairUrl, {
       method: "POST",
       headers: { Origin: firstUrl.origin },
@@ -87,7 +163,22 @@ test("concurrent PIN sessions use reachable free ports and preserve pairing and 
     });
     expect(paired.status).toBe(200);
     await paired.text();
-    expect((await first.result).cookie).toContain("auth=paired");
+    const client = await first.result;
+    await expect(client.system.getSystemInformation()).resolves.toMatchObject({
+      result: [{ model: "BRAVIA" }],
+    });
+    activeCookie = undefined;
+    await expect(client.system.getSystemInformation()).rejects.toMatchObject({ id: 403 });
+    const expired = new BraviaError("Forbidden", 403, 1);
+    first.authentication.refreshAfterFailure(expired);
+    first.authentication.refreshAfterFailure(expired);
+    await renewed.promise;
+    await expect
+      .poll(() => client.system.getSystemInformation())
+      .toMatchObject({
+        result: [{ model: "BRAVIA" }],
+      });
+    expect(renewals).toBe(1);
     const cancelled = expect(second.result).rejects.toThrow("TV authentication stopped.");
     second.authentication.stop();
     await cancelled;

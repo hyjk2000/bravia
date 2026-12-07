@@ -19,7 +19,7 @@ Control Sony BRAVIA TVs in Apple Home: power, volume, mute, inputs, apps, and re
 
 **Pre-shared key:** Set a key in the TV's IP control settings and enter it as `psk`.
 
-**PIN:** Leave `psk` blank. Open the full URL in the Homebridge logs and enter the PIN shown on the TV. Saved sessions skip pairing.
+**PIN:** Leave `psk` blank. When the TV asks for a PIN, open the full URL in the Homebridge logs and enter the PIN shown on the TV. Homebridge reuses its registered `clientid` to renew sessions without a PIN.
 
 The temporary pairing page uses a dynamic port on the Homebridge host. If needed, replace only the URL's hostname with the host's LAN IP; preserve the port and path. Docker host networking allows access to this port.
 
@@ -78,7 +78,7 @@ Report issues with versions, TV model/firmware, sanitized config, and logs. Remo
 
 ## Storage
 
-Sessions and accessory state live in `<Homebridge storage>/plugin-persist/hyjk2000-homebridge-bravia/<uuid>.json`. Protect these files and backups as credentials. Pre-shared keys remain in Homebridge's config.
+The `clientid` and accessory state live in `<Homebridge storage>/plugin-persist/hyjk2000-homebridge-bravia/<uuid>.json`. Protect these files and backups: the registered `clientid` can renew a TV session without a PIN. Session cookies are kept in memory only. Pre-shared keys remain in Homebridge's config.
 
 ## Development
 

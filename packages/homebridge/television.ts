@@ -53,6 +53,7 @@ export class Television {
   private readonly accessory: PlatformAccessory;
   private readonly client: Bravia;
   private readonly save: () => void;
+  private readonly onRequestFailure: (error: unknown) => void;
 
   constructor(
     api: RuntimeAPI,
@@ -61,6 +62,7 @@ export class Television {
     accessory: PlatformAccessory,
     client: Bravia,
     save: () => void,
+    onRequestFailure: (error: unknown) => void = () => {},
   ) {
     this.api = api;
     this.log = log;
@@ -68,6 +70,7 @@ export class Television {
     this.accessory = accessory;
     this.client = client;
     this.save = save;
+    this.onRequestFailure = onRequestFailure;
     const { Service: S, Characteristic: C } = api.hap;
     accessory.category = api.hap.Categories.TELEVISION;
     this.information =
@@ -194,7 +197,7 @@ export class Television {
       if (this.stopped) throw new Error("Plugin is shutting down");
       return await operation();
     } catch (error) {
-      this.debug(`${this.config.name}: command failed`, error);
+      this.reportRequestFailure(`${this.config.name}: command failed`, error);
       if (error instanceof this.api.hap.HapStatusError) throw error;
       throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     } finally {
@@ -210,14 +213,14 @@ export class Television {
       interfaceInfo = (await this.client.system.getInterfaceInformation()).result[0];
       this.accessory.context.interfaceInfo = interfaceInfo;
     } catch (error) {
-      this.debug(`${this.config.name}: interface information unavailable`, error);
+      this.reportRequestFailure(`${this.config.name}: interface information unavailable`, error);
     }
     if (this.stopped) return;
     try {
       systemInfo = (await this.client.system.getSystemInformation()).result[0];
       this.accessory.context.systemInfo = systemInfo;
     } catch (error) {
-      this.debug(`${this.config.name}: system information unavailable`, error);
+      this.reportRequestFailure(`${this.config.name}: system information unavailable`, error);
     }
     if (this.stopped) return;
     this.information
@@ -326,11 +329,11 @@ export class Television {
       } catch (error) {
         // Sony may not identify app playback. Keep the last known input until a read
         // identifies different content or the TV reports standby.
-        this.debug(`${this.config.name}: playing content unavailable`, error);
+        this.reportRequestFailure(`${this.config.name}: playing content unavailable`, error);
       }
     } catch (error) {
       this.commitStatus({ powerUnavailable: true }, revision);
-      this.debug(`${this.config.name}: status unavailable`, error);
+      this.reportRequestFailure(`${this.config.name}: status unavailable`, error);
     } finally {
       if (!this.stopped) this.save();
     }
@@ -427,7 +430,7 @@ export class Television {
           if (!previous) this.accessory.context.nextInputIdentifier = nextIdentifier + 1;
         }
       } catch (error) {
-        this.debug(`${this.config.name}: cannot scan ${group}`, error);
+        this.reportRequestFailure(`${this.config.name}: cannot scan ${group}`, error);
       }
     }
     if (!this.stopped) {
@@ -493,7 +496,8 @@ export class Television {
     this.accessory.context.inputs = [...this.inputs.values()];
   }
 
-  private debug(message: string, error: unknown): void {
+  private reportRequestFailure(message: string, error: unknown): void {
+    if (!this.stopped) this.onRequestFailure(error);
     if (this.config.debug) this.log.info(message, String(error));
     else this.log.debug(message, String(error));
   }

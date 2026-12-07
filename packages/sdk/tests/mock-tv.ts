@@ -5,7 +5,10 @@ let nextTvId = 0;
 export const HDMI_1 = "extInput:hdmi?port=1";
 export const HDMI_2 = "extInput:hdmi?port=2";
 export const CHANNEL = "tv:dvbt?trip=1.2.3&srvName=News";
-export const APP_URI = 'localapp://webappruntime?url=https%3A%2F%2Fexample.test%2F&q="news"';
+export const CEC = "extInput:cec?type=player&port=1&logicalAddr=8";
+export const MIRRORING = "extInput:widi?port=1";
+export const APP_URI = "com.sony.dtv.test.example.video.MainActivity";
+const HEADPHONE = { target: "headphone", volume: 8, mute: false, minVolume: 0, maxVolume: 50 };
 
 interface RpcRequest {
   id: number;
@@ -14,7 +17,7 @@ interface RpcRequest {
   params: unknown[];
 }
 
-/** Stateful mock: setters change the state observed by later reads. */
+/** Models TV behavior with synthetic device, input, and app data. */
 export class MockTv {
   power = false;
   // Isolate MSW's cookie store across tests without relying on private MSW APIs.
@@ -22,7 +25,10 @@ export class MockTv {
   playingUri = HDMI_1;
   activeApp: string | undefined;
   readonly calls: string[] = [];
-  readonly ids = new Set<number>();
+  readonly registeredClients = new Set<string>();
+  private sessionNumber = 0;
+  private session: string | undefined;
+  tunerReady = false;
   readonly volumes = [
     {
       target: "speaker",
@@ -31,29 +37,30 @@ export class MockTv {
       minVolume: 0,
       maxVolume: 100,
     },
-    {
-      target: "headphone",
-      volume: 8,
-      mute: false,
-      minVolume: 0,
-      maxVolume: 50,
-    },
   ];
   readonly content: Record<string, { title: string; uri: string; index: number }[]> = {
     "extInput:hdmi": [
       { title: "HDMI 1", uri: HDMI_1, index: 0 },
       { title: "HDMI 2", uri: HDMI_2, index: 1 },
     ],
-    "extInput:component": [],
-    "extInput:scart": [],
-    "extInput:cec": [{ title: "Player", uri: "extInput:cec?port=1&logicalAddr=4", index: 0 }],
-    "extInput:widi": [],
+    "extInput:cec": [{ title: "Example Player", uri: CEC, index: 0 }],
+    "extInput:widi": [{ title: "Wireless Input", uri: MIRRORING, index: 0 }],
     "tv:dvbt": [{ title: "News", uri: CHANNEL, index: 0 }],
   };
 
+  expireSession(): void {
+    this.session = undefined;
+  }
+
+  connectHeadphones(): void {
+    this.volumes.push({ ...HEADPHONE });
+  }
+
   private authorized(request: Request): boolean {
+    // MSW appends its stored Set-Cookie values (including attributes) after the request header.
+    const cookie = request.headers.get("Cookie")?.split(";", 1)[0];
     return (
-      /(?:^|[;,]\s*)auth=tv-session(?:$|[;,])/.test(request.headers.get("Cookie") ?? "") ||
+      (this.session !== undefined && cookie === `auth=${this.session}`) ||
       request.headers.get("X-Auth-PSK") === "test-psk"
     );
   }
@@ -65,7 +72,7 @@ export class MockTv {
         '"urn:schemas-sony-com:service:IRCC:1#X_SendIRCC"',
       );
       if (!this.authorized(request)) {
-        return new HttpResponse("Unauthorized", { status: 401 });
+        return new HttpResponse(null);
       }
       const body = await request.text();
       expect(body).toMatch(/xmlns:s="http:\/\/schemas.xmlsoap.org\/soap\/envelope\/"/);
@@ -89,30 +96,38 @@ export class MockTv {
       const rpc = (await request.json()) as RpcRequest;
       expect(rpc.version).toBe("1.0");
       expect(Number.isInteger(rpc.id) && rpc.id >= 1 && rpc.id <= 2_147_483_647).toBe(true);
-      expect(this.ids.has(rpc.id), "Request IDs must distinguish calls on a client").toBe(false);
-      this.ids.add(rpc.id);
       this.calls.push(rpc.method);
       const success = (result: unknown[], headers?: [string, string][]) =>
         HttpResponse.json({ id: rpc.id, result }, { headers });
       const error = (code: number, message: string) =>
-        HttpResponse.json({ id: rpc.id, error: [code, message] });
+        HttpResponse.json(
+          { id: rpc.id, error: [code, message] },
+          {
+            status: code === 401 || code === 403 ? code : 200,
+            headers: code === 401 ? { "WWW-Authenticate": 'Basic realm="Private Page"' } : {},
+          },
+        );
       expect(Array.isArray(rpc.params)).toBe(true);
 
       if (path.service === "accessControl" && rpc.method === "actRegister") {
-        const [identity, permissions] = rpc.params;
+        const [identity, permissions] = rpc.params as [{ clientid: string }, unknown];
         expect(identity).toMatchObject({
           clientid: expect.any(String),
           nickname: expect.any(String),
         });
         expect(permissions).toStrictEqual([{ function: "WOL", value: "yes" }]);
-        if (this.authorized(request)) return success([]);
-        if (request.headers.get("Authorization") !== "Basic OjEyMzQ=") {
-          return new HttpResponse("PIN required", { status: 401 });
+        if (
+          !this.registeredClients.has(identity.clientid) &&
+          request.headers.get("Authorization") !== "Basic OjEyMzQ="
+        ) {
+          return error(401, "Unauthorized");
         }
+        this.registeredClients.add(identity.clientid);
+        this.session = `tv-session-${++this.sessionNumber}`;
         return success(
           [],
           [
-            ["Set-Cookie", "auth=tv-session; Path=/sony; HttpOnly"],
+            ["Set-Cookie", `auth=${this.session}; Path=/sony/; Max-Age=1209600`],
             ["Set-Cookie", "unrelated=not-the-session; Path=/"],
           ],
         );
@@ -124,13 +139,31 @@ export class MockTv {
           {
             productCategory: "tv",
             productName: "BRAVIA",
-            modelName: "FW-55BZ35F",
+            modelName: "BRAVIA Test Model",
             serverName: "",
             interfaceVersion: "5.0.1",
           },
         ]);
       }
-      if (!this.authorized(request)) return error(403, "Forbidden");
+      if (path.service === "system" && rpc.method === "getPowerStatus") {
+        return success([{ status: this.power ? "active" : "standby" }]);
+      }
+      if (path.service === "audio" && rpc.method === "getVolumeInformation") {
+        return success([this.volumes]);
+      }
+      if (!this.authorized(request)) {
+        return HttpResponse.json(
+          {
+            id: rpc.id,
+            error: [403, "Forbidden"],
+            auth_url: {
+              default: `${this.url}/sony/webauth/auth_default`,
+              tv: "http://127.0.0.1:80/sony/webauth/auth_tv",
+            },
+          },
+          { status: 403 },
+        );
+      }
       // PIN Basic credentials must not leak into subsequent TV requests.
       expect(request.headers.get("Authorization")).toBeNull();
       const input = rpc.params[0] as Record<string, unknown> | undefined;
@@ -140,16 +173,14 @@ export class MockTv {
           return success([
             {
               product: "TV",
-              model: "FW-55BZ35F",
+              model: "BRAVIA Test Model",
               name: "BRAVIA",
               language: "eng",
               serial: "1000001",
-              macAddr: "04:5D:4B:AD:6D:E1",
+              macAddr: "02:00:00:00:00:01",
               generation: "5.0.1",
             },
           ]);
-        case "system/getPowerStatus":
-          return success([{ status: this.power ? "active" : "standby" }]);
         case "system/setPowerStatus":
           expect(typeof input?.status).toBe("boolean");
           this.power = input!.status as boolean;
@@ -158,6 +189,7 @@ export class MockTv {
           expect(typeof input?.source).toBe("string");
           const entries = this.content[input!.source as string];
           if (!entries) return error(3, "Illegal Argument");
+          if (input!.source === "tv:dvbt" && !this.tunerReady) return error(7, "Illegal State");
           const start = (input!.stIdx as number | undefined) ?? 0;
           const count = (input!.cnt as number | undefined) ?? 50;
           return success([entries.slice(start, start + count)]);
@@ -183,14 +215,21 @@ export class MockTv {
           this.activeApp = undefined;
           return success([]);
         case "appControl/getApplicationList":
-          return success([[{ title: 'An "error" story', uri: APP_URI }]]);
+          return success([
+            [
+              {
+                title: "Example Video",
+                uri: APP_URI,
+                icon: `${this.url}/DIAL/icon/${APP_URI}.png`,
+              },
+              { title: 'An "error" story', uri: "app:test" },
+            ],
+          ]);
         case "appControl/setActiveApp":
           if (!this.power) return error(7, "Illegal State");
           expect(input?.uri).toBe(APP_URI);
           this.activeApp = input!.uri as string;
           return success([]);
-        case "audio/getVolumeInformation":
-          return success([this.volumes]);
         case "audio/setAudioMute":
           expect(typeof input?.status).toBe("boolean");
           for (const volume of this.volumes) volume.mute = input!.status as boolean;

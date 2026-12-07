@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest"
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { Bravia, BraviaError, IRCC_CODES } from "../index.ts";
-import { APP_URI, CHANNEL, HDMI_1, HDMI_2, MockTv } from "./mock-tv.ts";
+import { APP_URI, CEC, CHANNEL, HDMI_1, HDMI_2, MIRRORING, MockTv } from "./mock-tv.ts";
 
 const server = setupServer();
 let tv: MockTv;
@@ -28,38 +28,36 @@ describe("Homebridge startup: interface probe → PIN pairing → metadata → s
     } = await client.system.getInterfaceInformation();
     expect(device).toMatchObject({
       productName: "BRAVIA",
-      modelName: "FW-55BZ35F",
+      modelName: "BRAVIA Test Model",
     });
 
-    // checkRegistration(): first request displays a PIN; an incorrect PIN stays challenged.
-    expect(await client.accessControl.actRegister(identity)).toBeNull();
-    expect(await client.accessControl.actRegister({ ...identity, pin: "0000" })).toBeNull();
-    expect(client.cookie).toBeUndefined();
-
-    // Retry with the on-screen PIN. Ignore unrelated Set-Cookie headers and cookie attributes.
-    expect(await client.accessControl.actRegister({ ...identity, pin: "1234" })).toBe(
-      "auth=tv-session",
-    );
-    expect(client.cookie).toBe("auth=tv-session");
+    await expect(client.accessControl.actRegister(identity)).rejects.toMatchObject({
+      id: 401,
+      requestId: 2,
+    });
+    await expect(
+      client.accessControl.actRegister({ ...identity, pin: "0000" }),
+    ).rejects.toMatchObject({
+      id: 401,
+      requestId: 3,
+    });
+    await expect(
+      client.accessControl.actRegister({ ...identity, pin: "1234" }),
+    ).resolves.toStrictEqual({
+      id: 4,
+      result: [],
+    });
     const {
       result: [system],
     } = await client.system.getSystemInformation();
     expect(system).toMatchObject({
       serial: "1000001",
-      macAddr: "04:5D:4B:AD:6D:E1",
+      macAddr: "02:00:00:00:00:01",
       generation: "5.0.1",
     });
 
-    // receiveSources() → receiveNextSources(): configured sources are scanned sequentially.
     const inputs = [];
-    for (const source of [
-      "extInput:hdmi",
-      "extInput:component",
-      "extInput:scart",
-      "extInput:cec",
-      "extInput:widi",
-      "tv:dvbt",
-    ]) {
+    for (const source of ["extInput:hdmi", "extInput:cec", "extInput:widi"]) {
       const {
         result: [entries],
       } = await client.avContent.getContentList({ source, stIdx: 0 });
@@ -68,15 +66,26 @@ describe("Homebridge startup: interface probe → PIN pairing → metadata → s
     expect(inputs.map(({ title, uri }) => ({ title, uri }))).toStrictEqual([
       { title: "HDMI 1", uri: HDMI_1 },
       { title: "HDMI 2", uri: HDMI_2 },
-      { title: "Player", uri: "extInput:cec?port=1&logicalAddr=4" },
-      { title: "News", uri: CHANNEL },
+      { title: "Example Player", uri: CEC },
+      { title: "Wireless Input", uri: MIRRORING },
     ]);
+    for (const source of ["extInput:component", "extInput:scart"]) {
+      await expect(client.avContent.getContentList({ source, stIdx: 0 })).rejects.toMatchObject({
+        id: 3,
+      });
+    }
+    await expect(
+      client.avContent.getContentList({ source: "tv:dvbt", stIdx: 0 }),
+    ).rejects.toMatchObject({ id: 7 });
 
     // receiveApplications(): result[0] is a list; a title containing '"error"' is not an API error.
     const {
       result: [apps],
     } = await client.appControl.getApplicationList();
-    expect(apps).toStrictEqual([{ title: 'An "error" story', uri: APP_URI }]);
+    expect(apps).toStrictEqual([
+      { title: "Example Video", uri: APP_URI, icon: `${tv.url}/DIAL/icon/${APP_URI}.png` },
+      { title: 'An "error" story', uri: "app:test" },
+    ]);
     expect(tv.calls).toStrictEqual([
       "getInterfaceInformation",
       "actRegister",
@@ -95,19 +104,13 @@ describe("Homebridge startup: interface probe → PIN pairing → metadata → s
 });
 
 describe("Homebridge input selection: power on → select input/app → poll → standby", () => {
-  test("restores a saved session and observes content/power transitions without implicit wakeups", async () => {
-    const client = new Bravia({
-      baseUrl: `${tv.url}/ignored/path`,
-      cookie: "auth=tv-session",
-    });
-
-    // checkRegistration() with a saved cookie succeeds without another PIN.
-    expect(
-      await client.accessControl.actRegister({
-        clientid: "saved-controller",
-        nickname: "homebridge",
-      }),
-    ).toBe("auth=tv-session");
+  test("uses a registered identity and observes content/power transitions without implicit wakeups", async () => {
+    const client = new Bravia({ baseUrl: `${tv.url}/ignored/path` });
+    tv.registeredClients.add("saved-client");
+    tv.tunerReady = true;
+    await expect(
+      client.accessControl.actRegister({ clientid: "saved-client", nickname: "homebridge" }),
+    ).resolves.toStrictEqual({ id: 1, result: [] });
     expect((await client.system.getPowerStatus()).result).toStrictEqual([{ status: "standby" }]);
 
     // Selecting content while off must expose Illegal State, not silently power on.
@@ -159,7 +162,7 @@ describe("Homebridge input selection: power on → select input/app → poll →
   });
 
   test("pages legacy source lists explicitly instead of assuming the first page is complete", async () => {
-    const client = new Bravia({ baseUrl: tv.url, cookie: "auth=tv-session" });
+    const client = new Bravia({ baseUrl: tv.url, psk: "test-psk" });
     const first = await client.avContent.getContentList({
       source: "extInput:hdmi",
       stIdx: 0,
@@ -184,6 +187,7 @@ describe("Homebridge input selection: power on → select input/app → poll →
 describe("Homebridge speaker/remote callbacks: read → change → read back", () => {
   test("controls independent audio targets, global mute, IRCC volume and power-off", async () => {
     const client = new Bravia({ baseUrl: tv.url, psk: "test-psk" });
+    tv.connectHeadphones();
     await client.system.setPowerStatus({ status: true });
 
     // getVolume()/getMuted(): choose the configured output from result[0].
@@ -258,7 +262,7 @@ describe("Homebridge speaker/remote callbacks: read → change → read back", (
 
 describe("API/transport failures remain visible to the caller", () => {
   test("distinguishes an API error code from its request ID and permits a subsequent valid selection", async () => {
-    const client = new Bravia({ baseUrl: tv.url, cookie: "auth=tv-session" });
+    const client = new Bravia({ baseUrl: tv.url, psk: "test-psk" });
     await client.system.setPowerStatus({ status: true });
     const failure = client.avContent.setPlayContent({
       uri: "extInput:hdmi?port=99",
@@ -279,72 +283,61 @@ describe("API/transport failures remain visible to the caller", () => {
     await expect(anonymous.system.getSystemInformation()).rejects.toMatchObject({ id: 403 });
 
     server.use(
-      http.post(
-        `${tv.url}/sony/accessControl`,
-        () => new HttpResponse("Forbidden", { status: 403 }),
-      ),
+      http.post(`${tv.url}/sony/accessControl`, async ({ request }) => {
+        const { id } = (await request.json()) as { id: number };
+        return HttpResponse.json({ id, error: [403, "Forbidden"] }, { status: 403 });
+      }),
     );
     await expect(
       anonymous.accessControl.actRegister({
-        clientid: "controller",
+        clientid: "homebridge",
         nickname: "homebridge",
       }),
-    ).rejects.toMatchObject({ response: { status: 403 } });
+    ).rejects.toMatchObject({ id: 403, requestId: 2 });
 
     const client = new Bravia({ baseUrl: tv.url, psk: "test-psk" });
     let attempts = 0;
     server.use(
       http.post(`${tv.url}/sony/audio`, () => {
         attempts++;
-        return new HttpResponse("Unavailable", { status: 503 });
+        return HttpResponse.error();
       }),
     );
     await expect(
       client.audio.setAudioVolume({ target: "speaker", volume: "+1" }),
-    ).rejects.toMatchObject({ response: { status: 503 } });
+    ).rejects.toThrow();
     expect(attempts).toBe(1);
     expect(tv.volumes[0]!.volume).toBe(20);
-
-    server.use(
-      http.post(
-        `${tv.url}/sony/IRCC`,
-        () => new HttpResponse("<s:Fault>Failed</s:Fault>", { status: 500 }),
-      ),
-    );
-    await expect(client.ircc.sendCode(IRCC_CODES.PowerOff)).rejects.toMatchObject({
-      response: { status: 500 },
-    });
   });
 
-  test("accepts a JSON PIN challenge, then handles an empty SOAP success response", async () => {
+  test("renews an expired session on the same client using its registered identity", async () => {
     const client = new Bravia({ baseUrl: tv.url });
-    server.use(
-      http.post(
-        `${tv.url}/sony/accessControl`,
-        async ({ request }) => {
-          const { id } = (await request.json()) as { id: number };
-          return HttpResponse.json({ id, error: [401, "Unauthorized"] });
-        },
-        { once: true },
-      ),
-    );
-    expect(
-      await client.accessControl.actRegister({
-        clientid: "controller",
-        nickname: "homebridge",
-      }),
-    ).toBeNull();
-    expect(
-      await client.accessControl.actRegister({
-        clientid: "controller",
-        nickname: "homebridge",
-        pin: "1234",
-      }),
-    ).toBe("auth=tv-session");
+    const identity = { clientid: "homebridge", nickname: "homebridge" };
+    await client.accessControl.actRegister({ ...identity, pin: "1234" });
+    await expect(client.system.getSystemInformation()).resolves.toMatchObject({ id: 2 });
 
-    server.use(http.post(`${tv.url}/sony/IRCC`, () => new HttpResponse(null, { status: 200 })));
-    await client.ircc.sendCode(IRCC_CODES.Play);
-    // A JSON read after an empty SOAP response still uses the paired session.
-    expect((await client.system.getSystemInformation()).result[0].serial).toBe("1000001");
+    tv.expireSession();
+    await expect(client.system.getPowerStatus()).resolves.toMatchObject({ id: 3 });
+    await expect(client.system.getSystemInformation()).rejects.toMatchObject({
+      id: 403,
+      requestId: 4,
+    });
+    await expect(client.accessControl.actRegister(identity)).resolves.toStrictEqual({
+      id: 5,
+      result: [],
+    });
+    await expect(client.system.getSystemInformation()).resolves.toMatchObject({ id: 6 });
+
+    const otherIdentity = { clientid: "other-homebridge", nickname: identity.nickname };
+    await expect(client.accessControl.actRegister(otherIdentity)).rejects.toMatchObject({
+      id: 401,
+    });
+    await expect(client.system.getSystemInformation()).resolves.toMatchObject({ id: 8 });
+  });
+
+  test("ignores an empty IRCC response body", async () => {
+    const client = new Bravia({ baseUrl: tv.url, psk: "test-psk" });
+    server.use(http.post(`${tv.url}/sony/IRCC`, () => new HttpResponse(null)));
+    await expect(client.ircc.sendCode(IRCC_CODES.Play)).resolves.toBeUndefined();
   });
 });

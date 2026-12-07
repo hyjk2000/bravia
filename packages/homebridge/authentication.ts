@@ -9,19 +9,7 @@ import type { TvConfig } from "./config.ts";
 const MAX_BODY_BYTES = 1024;
 
 function authenticationRequired(error: unknown): boolean {
-  if (error instanceof BraviaError) {
-    return error.id === 401 || error.id === 403;
-  }
-  if (typeof error !== "object" || error === null || !("response" in error)) {
-    return false;
-  }
-  const response = error.response;
-  return (
-    typeof response === "object" &&
-    response !== null &&
-    "status" in response &&
-    (response.status === 401 || response.status === 403)
-  );
+  return error instanceof BraviaError && (error.id === 401 || error.id === 403);
 }
 
 function respond(response: ServerResponse, status: number, body: string, html = false): void {
@@ -90,16 +78,14 @@ function readForm(request: IncomingMessage): Promise<URLSearchParams> {
 }
 
 interface PendingRegistration {
-  client: Bravia;
-  resolve: (client: Bravia) => void;
+  resolve: () => void;
   reject: (error: Error) => void;
 }
 
 export interface AuthenticationOptions {
   config: TvConfig;
   baseUrl: string;
-  cookie?: string;
-  clientId: string;
+  clientid: string;
   log: Logging;
 }
 
@@ -109,46 +95,63 @@ export class Authentication {
   private server?: Server;
   private pending?: PendingRegistration;
   private submitting = false;
-  private client?: Bravia;
+  private readonly client: Bravia;
+  private renewal?: Promise<void>;
   private readonly formToken = randomBytes(24).toString("base64url");
 
   private readonly options: AuthenticationOptions;
 
   constructor(options: AuthenticationOptions) {
     this.options = options;
+    this.client = new Bravia({ baseUrl: options.baseUrl, psk: options.config.psk || undefined });
   }
 
   async authenticate(): Promise<Bravia> {
     this.assertRunning();
-    const { baseUrl, config, clientId } = this.options;
-    const cookie = this.client?.cookie ?? this.options.cookie;
-    let client = new Bravia({ baseUrl, cookie, psk: config.psk });
-    this.client = client;
-    if (cookie || config.psk) {
-      try {
-        await client.system.getPowerStatus();
-        this.assertRunning();
-        return client;
-      } catch (error) {
-        this.assertRunning();
-        if (!authenticationRequired(error)) {
-          throw error;
-        }
-      }
+    if (this.options.config.psk) {
+      await this.client.system.getSystemInformation();
+    } else {
+      await this.renew();
     }
-
-    // Never reuse a rejected cookie or PSK for PIN-based registration.
-    client = new Bravia({ baseUrl });
-    this.client = client;
-    const registeredCookie = await client.accessControl.actRegister({
-      clientid: clientId,
-      nickname: "Homebridge Bravia",
-    });
     this.assertRunning();
-    if (registeredCookie) {
-      return client;
+    return this.client;
+  }
+
+  refreshAfterFailure(error: unknown): void {
+    if (this.stopped || this.options.config.psk || this.renewal || !authenticationRequired(error)) {
+      return;
     }
-    return this.waitForPin(client);
+    void this.renew().catch(() => {
+      if (!this.stopped) {
+        this.options.log.warn("[%s] Could not renew TV registration.", this.options.config.name);
+      }
+    });
+  }
+
+  private renew(): Promise<void> {
+    this.renewal ??= this.register().finally(() => {
+      this.renewal = undefined;
+    });
+    return this.renewal;
+  }
+
+  private actRegister(pin?: string) {
+    return this.client.accessControl.actRegister({
+      clientid: this.options.clientid,
+      nickname: "Homebridge Bravia",
+      pin,
+    });
+  }
+
+  private async register(): Promise<void> {
+    try {
+      await this.actRegister();
+    } catch (error) {
+      this.assertRunning();
+      if (error instanceof BraviaError && error.id === 401) return this.waitForPin();
+      throw error;
+    }
+    this.assertRunning();
   }
 
   stop(): void {
@@ -165,10 +168,10 @@ export class Authentication {
     }
   }
 
-  private waitForPin(client: Bravia): Promise<Bravia> {
+  private waitForPin(): Promise<void> {
     this.assertRunning();
-    const { promise, resolve, reject } = Promise.withResolvers<Bravia>();
-    this.pending = { client, resolve, reject };
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.pending = { resolve, reject };
     const server = createServer({ maxHeaderSize: 8192 }, (request, response) => {
       void this.handleRequest(request, response).catch(() => {
         this.options.log.error("[%s] Could not handle the PIN request.", this.options.config.name);
@@ -281,24 +284,24 @@ export class Authentication {
     }
     this.submitting = true;
     try {
-      const cookie = await pending.client.accessControl.actRegister({
-        clientid: this.options.clientId,
-        nickname: "Homebridge Bravia",
-        pin,
-      });
+      await this.actRegister(pin);
       if (this.stopped || this.pending !== pending) {
         respond(response, 503, "Registration has stopped.\n");
         return;
       }
-      if (!cookie) {
+      this.pending = undefined;
+      respond(response, 200, "TV paired. You may close this page.\n");
+      pending.resolve();
+      this.closeServer(false);
+    } catch (error) {
+      if (this.stopped || this.pending !== pending) {
+        respond(response, 503, "Registration has stopped.\n");
+        return;
+      }
+      if (error instanceof BraviaError && error.id === 401) {
         respond(response, 401, "The TV did not accept the PIN. Reload the form and try again.\n");
         return;
       }
-      this.pending = undefined;
-      respond(response, 200, "TV paired. You may close this page.\n");
-      pending.resolve(pending.client);
-      this.closeServer(false);
-    } catch {
       this.options.log.warn(
         "[%s] TV registration failed; try submitting the PIN again.",
         this.options.config.name,

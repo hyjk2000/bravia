@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { BraviaError, type Bravia } from "@hyjk2000/bravia-sdk";
+import { BraviaError } from "@hyjk2000/bravia-sdk";
 import type { DynamicPlatformPlugin, Logging, PlatformAccessory } from "homebridge";
 import type { SerializedPlatformAccessory } from "homebridge/lib/platformAccessory.js";
 import { Authentication } from "./authentication.ts";
@@ -29,7 +29,6 @@ interface DeviceState {
   plugin: typeof PLUGIN_NAME;
   uuid: string;
   clientId: string;
-  cookie?: string;
   accessory?: SerializedPlatformAccessory;
 }
 
@@ -43,7 +42,6 @@ interface Device extends ConfiguredDevice {
   state: DeviceState;
   accessory: PlatformAccessory;
   authentication: Authentication;
-  client?: Bravia;
   television?: Television;
   published: boolean;
   persistedJson?: string;
@@ -67,15 +65,6 @@ function failureDescription(error: unknown): string {
     if ("code" in error && typeof error.code === "string" && /^[A-Z_0-9]+$/.test(error.code)) {
       return error.code;
     }
-    if (
-      "response" in error &&
-      typeof error.response === "object" &&
-      error.response !== null &&
-      "status" in error.response &&
-      typeof error.response.status === "number"
-    ) {
-      return `HTTP status ${error.response.status}`;
-    }
   }
   // Error objects may contain HTTP headers and credentials; never pass them to the logger.
   return "connection or initialization error";
@@ -91,8 +80,7 @@ function isDeviceState(value: unknown, uuid: string): value is DeviceState {
     state.plugin === PLUGIN_NAME &&
     state.uuid === uuid &&
     typeof state.clientId === "string" &&
-    state.clientId.length > 0 &&
-    (state.cookie === undefined || typeof state.cookie === "string")
+    state.clientId.length > 0
   );
 }
 
@@ -214,8 +202,7 @@ export class BraviaPlatform implements DynamicPlatformPlugin {
       const authentication = new Authentication({
         config: configured.config,
         baseUrl: configured.baseUrl,
-        cookie: state.cookie,
-        clientId: state.clientId,
+        clientid: state.clientId,
         log: this.log,
       });
       const device: Device = {
@@ -247,23 +234,22 @@ export class BraviaPlatform implements DynamicPlatformPlugin {
       return;
     }
     try {
-      device.client = await device.authentication.authenticate();
+      const client = await device.authentication.authenticate();
       if (this.stopped) {
         return;
       }
-      device.state.cookie = device.client.cookie;
-      this.saveDevice(device);
       device.television = new Television(
         this.api,
         this.log,
         device.config,
         device.accessory,
-        device.client,
+        client,
         () => {
           if (!this.stopped) {
             this.saveDevice(device);
           }
         },
+        (error) => device.authentication.refreshAfterFailure(error),
       );
       await device.television.start();
       if (this.stopped) {
@@ -357,15 +343,13 @@ export class BraviaPlatform implements DynamicPlatformPlugin {
       if (!isDeviceState(state, uuid)) {
         throw new Error("Invalid private device state.");
       }
-      return state;
+      const { version, plugin, clientId, accessory } = state;
+      return { version, plugin, uuid, clientId, accessory };
     } catch (error) {
       if (
         !(typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
       ) {
-        this.log.warn(
-          "Could not read private TV state for %s; creating a fresh controller session.",
-          uuid,
-        );
+        this.log.warn("Could not read private TV state for %s; generating a new clientid.", uuid);
       }
     }
     return { version: 1, plugin: PLUGIN_NAME, uuid, clientId: `Homebridge:${randomUUID()}` };
@@ -374,9 +358,6 @@ export class BraviaPlatform implements DynamicPlatformPlugin {
   private saveDevice(device: Device): void {
     let temporaryPath: string | undefined;
     try {
-      if (device.client) {
-        device.state.cookie = device.client.cookie;
-      }
       if (device.accessory.getService(this.api.hap.Service.Television)) {
         // Homebridge's serializer requires both identifiers, including for external accessories.
         device.accessory._associatedPlugin = PLUGIN_NAME;

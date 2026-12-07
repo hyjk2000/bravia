@@ -17,8 +17,6 @@ type RpcErrorResponse = {
 export interface BraviaOptions {
   /** TV origin, including scheme and optional port, e.g. `http://192.168.1.100:80`. */
   baseUrl: string;
-  /** Saved session cookie in `auth=value` form, without cookie attributes. */
-  cookie?: string;
   /** Pre-shared key configured on the TV; applies to API calls and remote keys. */
   psk?: string;
   /** Request deadline in milliseconds, including JSON body reads. Defaults to 10,000. */
@@ -27,7 +25,7 @@ export interface BraviaOptions {
 
 /**
  * A request rejected by the Sony API.
- * HTTP, network, timeout, and response-parsing failures are separate errors.
+ * Network, timeout, and response-parsing failures are separate errors.
  */
 export class BraviaError extends Error {
   override name = "BraviaError";
@@ -47,17 +45,6 @@ export class BraviaError extends Error {
   }
 }
 
-export class HttpError extends Error {
-  override name = "HTTPError";
-
-  public readonly response: Response;
-
-  constructor(response: Response) {
-    super(`HTTP status ${response.status}`);
-    this.response = response;
-  }
-}
-
 export class BraviaTransport {
   private readonly baseUrl: URL;
   private readonly psk: string | undefined;
@@ -65,18 +52,13 @@ export class BraviaTransport {
   private sessionCookie: string | undefined;
   private nextId = 1;
 
-  constructor({ baseUrl, cookie, psk, timeoutMs = 10_000 }: BraviaOptions) {
-    this.sessionCookie = cookie;
+  constructor({ baseUrl, psk, timeoutMs = 10_000 }: BraviaOptions) {
     this.baseUrl = new URL("/sony/", baseUrl);
     this.psk = psk;
     this.timeoutMs = timeoutMs;
   }
 
-  get cookie(): string | undefined {
-    return this.sessionCookie;
-  }
-
-  private async post(
+  private post(
     service: string,
     body: string,
     requestHeaders: Record<string, string>,
@@ -89,22 +71,12 @@ export class BraviaTransport {
       headers.set("Cookie", this.sessionCookie);
     }
     // Never retry commands: relative volume changes and remote keys have side effects.
-    const response = await fetch(new URL(service, this.baseUrl), {
+    return fetch(new URL(service, this.baseUrl), {
       method: "POST",
       body,
       headers,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    for (const header of response.headers.getSetCookie()) {
-      const cookie = parseSetCookie(header);
-      if (cookie.name === "auth" && cookie.value !== undefined) {
-        this.sessionCookie = stringifyCookie({ auth: cookie.value });
-      }
-    }
-    if (!response.ok) {
-      throw new HttpError(response);
-    }
-    return response;
   }
 
   async call<R extends unknown[]>(
@@ -125,6 +97,12 @@ export class BraviaTransport {
 
     // Sony specifies that a successful result takes precedence over error.
     if ("result" in json) {
+      for (const header of response.headers.getSetCookie()) {
+        const cookie = parseSetCookie(header);
+        if (cookie.name === "auth" && cookie.value !== undefined) {
+          this.sessionCookie = stringifyCookie({ auth: cookie.value });
+        }
+      }
       return json;
     }
     const [code, message] = json.error;
@@ -132,10 +110,9 @@ export class BraviaTransport {
   }
 
   async postIrcc(body: string): Promise<void> {
-    const response = await this.post("IRCC", body, {
+    await this.post("IRCC", body, {
       "Content-Type": "text/xml; charset=UTF-8",
       SOAPAction: '"urn:schemas-sony-com:service:IRCC:1#X_SendIRCC"',
     });
-    await response.text();
   }
 }

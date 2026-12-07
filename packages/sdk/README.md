@@ -39,38 +39,32 @@ if (power.status === "active") {
 
 ## Authentication
 
-Pass a pre-shared key as `psk` or a saved session cookie as `cookie`.
+Pass a pre-shared key as `psk` for TVs configured to use one.
 
-### PIN registration and persisted sessions
+### PIN registration and session renewal
 
-For TVs configured for PIN pairing instead of a pre-shared key:
+For TVs configured for PIN pairing, reuse a stable `clientid` each time
+you create a client or the TV rejects an expired session.
 
 ```ts
+import { Bravia, BraviaError } from "@hyjk2000/bravia-sdk";
+
 const tv = new Bravia({ baseUrl: "http://192.168.1.100" });
-const controller = {
-  clientid: "my-controller:stable-uuid",
-  nickname: "My controller",
-};
+const clientid = "my-app:stable-uuid";
+const nickname = "My app";
 
-await tv.accessControl.actRegister(controller);
-// Obtain the PIN displayed by the TV, then submit it with the same identity.
-const cookie = await tv.accessControl.actRegister({
-  ...controller,
-  pin: "1234",
-});
-
-if (cookie !== null) {
-  // Save securely. In a later process, restore the session:
-  const restored = new Bravia({
-    baseUrl: "http://192.168.1.100",
-    cookie,
-  });
+try {
+  await tv.accessControl.actRegister({ clientid, nickname });
+} catch (error) {
+  if (!(error instanceof BraviaError) || error.id !== 401) throw error;
+  const pin = await readPinFromUser(); // The TV displays the PIN.
+  await tv.accessControl.actRegister({ clientid, nickname, pin });
 }
 ```
 
-Keep the controller identity across registrations. A null result does not confirm
-pairing; see `actRegister` JSDoc for its return conditions. Save `tv.cookie` after
-later requests to retain session updates.
+Persist the `clientid`. The SDK keeps the session cookie for this instance.
+Call `actRegister({ clientid, nickname })` with a registered `clientid` to
+establish a fresh session without a PIN.
 
 ## Application responsibilities
 
@@ -81,10 +75,10 @@ later requests to retain session updates.
 ## Errors
 
 `BraviaError.id` is the Sony error code; `requestId` is the request correlation
-ID. HTTP and network errors propagate separately.
+ID. Network and timeout errors propagate separately.
 
 Requests have a configurable `timeoutMs` deadline (10 seconds by default),
-including JSON response body reads. HTTP errors expose `response.status`.
+including JSON response body reads.
 Commands are not automatically retried; retrying a volume step or remote key can
 repeat an action the TV already performed, even if the request timed out.
 
