@@ -1,5 +1,13 @@
 # @hyjk2000/homebridge-bravia
 
+## 0.0.7
+
+### Patch Changes
+
+- 30ffc1e: Fix TV authentication session renewal when using PIN registration.
+- Updated dependencies [30ffc1e]
+  - @hyjk2000/bravia-sdk@0.3.0
+
 ## 0.0.6
 
 ### Patch Changes

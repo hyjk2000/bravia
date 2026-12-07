@@ -1,5 +1,12 @@
 # @hyjk2000/bravia-sdk
 
+## 0.3.0
+
+### Minor Changes
+
+- 30ffc1e: - `actRegister` now passes through API response and keeps cookies internal. Resume session by calling `actRegister` with the registered client ID.
+  - `HttpError` is now removed and the client always parse error code in JSON-RPC response body.
+
 ## 0.2.0
 
 ### Minor Changes
